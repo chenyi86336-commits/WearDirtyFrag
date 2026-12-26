@@ -1,0 +1,1090 @@
+name: Build WearDirtyFrag (Watch 7)
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      enable_diag_patch:
+        description: '自动应用 Watch 7 诊断与兼容补丁 (dfroot.c / exp.c / bootstrap.c)'
+        required: false
+        default: true
+        type: boolean
+      build_samsung_ksu_32bit:
+        description: '同时云编译 32 位 armeabi-v7a 三星 KDP 版 KernelSU 管理器 (推荐备用，失败不影响 WearDirtyFrag 出包)'
+        required: false
+        default: true
+        type: boolean
+      ksu_repo:
+        description: '三星版 KernelSU 仓库 (默认 diabl0w/KernelSU)'
+        required: false
+        default: 'diabl0w/KernelSU'
+        type: string
+      ksu_ref:
+        description: '三星版 KernelSU 分支或 Tag (留空使用默认分支)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  ko-select-tests:
+    name: Native selection logic tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build and run tests/ko_select_test.c
+        run: |
+          cc -std=gnu11 -Wall -Wextra -Werror -I app/src/main/jniLibs \
+             tests/ko_select_test.c -o /tmp/ko_select_test
+          /tmp/ko_select_test
+
+  build-lkms:
+    name: LKMs / ${{ matrix.kmi }}
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        kmi:
+          - android12-5.10
+          - android13-5.10
+          - android13-5.15
+          - android14-5.15
+          - android14-6.1
+          - android15-6.6
+          - android16-6.12
+          - android17-6.18
+    container:
+      image: ghcr.io/ylarod/ddk-min:${{ matrix.kmi }}-20260828
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Patch dfroot.c for crash_dump32 cache invalidation
+        env:
+          ENABLE_DIAG_PATCH: ${{ github.event.inputs.enable_diag_patch }}
+        run: |
+          if [ "${ENABLE_DIAG_PATCH:-true}" = "false" ]; then
+            echo "[SKIP] enable_diag_patch=false"
+            exit 0
+          fi
+          if [ ! -f lkm/dfroot.c ]; then
+            echo "[MISMATCH] lkm/dfroot.c not found"
+            exit 0
+          fi
+          if grep -q "crash_dump32" lkm/dfroot.c; then
+            echo "[ALREADY] lkm/dfroot.c already references crash_dump32"
+            grep -n "crash_dump" lkm/dfroot.c || true
+            exit 0
+          fi
+          if awk '
+            BEGIN { state = 0; replaced = 0 }
+            state == 0 && index($0, "else if (kern_path_fn(\"/apex/com.android.runtime/bin/crash_dump64\"") > 0 {
+              print "    } else {"
+              print "        static const char *const cd_paths[] = {"
+              print "            \"/apex/com.android.runtime/bin/crash_dump64\","
+              print "            \"/apex/com.android.runtime/bin/crash_dump32\","
+              print "        };"
+              print "        int i;"
+              print "        for (i = 0; i < 2; i++) {"
+              print "            if (kern_path_fn(cd_paths[i], LOOKUP_FOLLOW, &p) == 0) {"
+              print "                invalidate_fn(p.dentry->d_inode->i_mapping);"
+              print "                path_put_fn(&p);"
+              print "                pr_info(\"dfroot: cleared page cache for %s\\n\", cd_paths[i]);"
+              print "            }"
+              print "        }"
+              print "    }"
+              state = 1
+              replaced = 1
+              next
+            }
+            state == 1 {
+              if ($0 ~ /} else \{/) { state = 2 }
+              next
+            }
+            state == 2 {
+              if ($0 ~ /^[ \t]*}[ \t]*$/) { state = 0 }
+              next
+            }
+            { print }
+            END {
+              if (replaced != 1 || state != 0) exit 2
+            }
+          ' lkm/dfroot.c > lkm/dfroot.c.patched; then
+            mv lkm/dfroot.c.patched lkm/dfroot.c
+            echo "[PATCHED] lkm/dfroot.c updated to invalidate crash_dump64 and crash_dump32"
+            grep -n "crash_dump" lkm/dfroot.c || true
+          else
+            rm -f lkm/dfroot.c.patched
+            echo "[MISMATCH] lkm/dfroot.c pattern did not match; keeping original file"
+            grep -n -C 5 "crash_dump" lkm/dfroot.c || true
+          fi
+
+      - name: Build dfroot.ko
+        run: |
+          cd lkm
+          make -j"$(nproc)"
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cp dfroot.ko "$GITHUB_WORKSPACE/out/dfroot-${{ matrix.kmi }}.ko"
+          make clean
+
+      - name: Upload WearDirtyFrag kernel module
+        uses: actions/upload-artifact@v7
+        with:
+          name: WearDirtyFrag-lkm-${{ matrix.kmi }}
+          path: out/dfroot-${{ matrix.kmi }}.ko
+
+  build-weardirtyfrag:
+    name: Build WearDirtyFrag APK (Watch 7)
+    needs: [ko-select-tests, build-lkms]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup signing keystore (fixed secret for in-place updates, or auto-generate)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD_SECRET: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS_SECRET: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD_SECRET: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          KS_PASS="${KEYSTORE_PASSWORD_SECRET:-dirtyfrag}"
+          KS_ALIAS="${KEY_ALIAS_SECRET:-dirtyfrag}"
+          KS_KEY_PASS="${KEY_PASSWORD_SECRET:-$KS_PASS}"
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | tr -d ' \t\r\n' | base64 --decode > app/keystore.jks
+            keytool -list -keystore app/keystore.jks -storepass "$KS_PASS" -alias "$KS_ALIAS"
+            echo "KEYSTORE_PASSWORD=$KS_PASS" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=$KS_ALIAS" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$KS_KEY_PASS" >> "$GITHUB_ENV"
+            echo "[*] Using fixed repository signing secret (supports in-place APK updates without uninstall)."
+          else
+            keytool -genkeypair -v -keystore app/keystore.jks -storetype JKS \
+              -storepass dirtyfrag -keypass dirtyfrag -alias dirtyfrag \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=WearDirtyFrag-Watch7, OU=Local, O=Watch7, C=CN"
+            echo "KEYSTORE_PASSWORD=dirtyfrag" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=dirtyfrag" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=dirtyfrag" >> "$GITHUB_ENV"
+            echo "[*] Generated temporary signing keystore (set KEYSTORE_BASE64 secret to allow in-place updates)."
+          fi
+          ls -lh app/keystore.jks
+
+      - name: Download DF LKMs
+        uses: actions/download-artifact@v7
+        with:
+          pattern: WearDirtyFrag-lkm-*
+          merge-multiple: true
+          path: app/src/main/jniLibs/ko/
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: gradle/actions/setup-gradle@v6
+
+      - name: Test kernel support classification
+        run: |
+          mkdir -p "$RUNNER_TEMP/kernel-support-tests"
+          javac --release 11 -d "$RUNNER_TEMP/kernel-support-tests" \
+            app/src/main/java/cc/star0/wear/dirtyfrag/KernelSupport.java tests/KernelSupportTest.java
+          java -cp "$RUNNER_TEMP/kernel-support-tests" cc.star0.wear.dirtyfrag.KernelSupportTest \
+            app/src/main/res/values/supported_kernels.xml app/src/main/jniLibs/ko
+
+      - name: Apply Watch 7 diagnostic and compatibility patches (exp.c / bootstrap.c)
+        env:
+          ENABLE_DIAG_PATCH: ${{ github.event.inputs.enable_diag_patch }}
+        run: |
+          if [ "${ENABLE_DIAG_PATCH:-true}" = "false" ]; then
+            echo "[SKIP] enable_diag_patch=false"
+            exit 0
+          fi
+          if [ -f app/build.gradle.kts ]; then
+            grep -n "versionName\|versionCode" app/build.gradle.kts || true
+          fi
+          python3 - <<'PYEOF'
+          import pathlib, re
+
+          def find_block_end(src, open_brace_idx):
+              """Find matching '}' skipping C strings, char literals, and comments."""
+              n = len(src)
+              i = open_brace_idx
+              depth = 0
+              while i < n:
+                  c = src[i]
+                  if c == '/' and i + 1 < n and src[i + 1] == '/':
+                      i += 2
+                      while i < n and src[i] != '\n':
+                          i += 1
+                      continue
+                  if c == '/' and i + 1 < n and src[i + 1] == '*':
+                      i += 2
+                      while i + 1 < n and not (src[i] == '*' and src[i + 1] == '/'):
+                          i += 1
+                      i += 2
+                      continue
+                  if c == '"':
+                      i += 1
+                      while i < n:
+                          if src[i] == '\\':
+                              i += 2
+                              continue
+                          if src[i] == '"':
+                              i += 1
+                              break
+                          i += 1
+                      continue
+                  if c == "'":
+                      i += 1
+                      while i < n:
+                          if src[i] == '\\':
+                              i += 2
+                              continue
+                          if src[i] == "'":
+                              i += 1
+                              break
+                          i += 1
+                      continue
+                  if c == '{':
+                      depth += 1
+                  elif c == '}':
+                      depth -= 1
+                      if depth == 0:
+                          return i
+                  i += 1
+              return -1
+
+          def find_func(src, pattern):
+              m = re.search(pattern, src, re.MULTILINE)
+              if not m:
+                  return None
+              brace = src.find('{', m.end() - 1)
+              if brace == -1:
+                  return None
+              end = find_block_end(src, brace)
+              if end == -1:
+                  return None
+              return (m.start(), brace, end + 1)
+
+          def ensure_include(src, hdr, anchor='#include <unistd.h>'):
+              inc = f'#include <{hdr}>'
+              if inc in src:
+                  return src, False
+              pos = src.find(anchor)
+              if pos != -1:
+                  nl = src.find('\n', pos)
+                  if nl != -1:
+                      return src[:nl + 1] + inc + '\n' + src[nl + 1:], True
+              return inc + '\n' + src, True
+
+          def show_context(label, src, kw):
+              lines = src.splitlines()
+              print(f"[MISMATCH] {label} (searching '{kw}'):")
+              hits = 0
+              for idx, ln in enumerate(lines):
+                  if kw in ln:
+                      lo = max(0, idx - 3)
+                      hi = min(len(lines), idx + 8)
+                      for j in range(lo, hi):
+                          print(f"  {j+1:4d}: {lines[j]}")
+                      print("  ---")
+                      hits += 1
+                      if hits >= 2:
+                          break
+              if hits == 0:
+                  print("  (keyword not found)")
+
+          # =====================================================================
+          # 1. Patch app/src/main/jniLibs/exp.c
+          # =====================================================================
+          exp_path = pathlib.Path("app/src/main/jniLibs/exp.c")
+          if not exp_path.exists():
+              print("[MISMATCH] app/src/main/jniLibs/exp.c not found")
+          else:
+              exp = exp_path.read_text(encoding="utf-8")
+              orig_exp = exp
+
+              diag_helpers = """static const char *diag_fs_name(unsigned long long magic) {
+              switch (magic) {
+              case 0xEF53ULL:     return "ext4";
+              case 0xE0F5E1E2ULL: return "erofs";
+              case 0x73717368ULL: return "squashfs";
+              case 0xF2F52010ULL: return "f2fs";
+              case 0x01021994ULL: return "tmpfs";
+              case 0x9123683EULL: return "btrfs";
+              default:            return "unknown";
+              }
+          }
+
+          static void diag_print_fs(const char *path) {
+              struct stat st;
+              struct statfs sfs;
+              if (statfs(path, &sfs) != 0) {
+                  printf("[diag] fs %s: statfs failed errno=%d(%s)\\n",
+                         path, errno, strerror(errno));
+                  return;
+              }
+              long long fsz = -1;
+              if (stat(path, &st) == 0)
+                  fsz = (long long)st.st_size;
+              unsigned long long magic = (unsigned long long)sfs.f_type;
+              printf("[diag] fs %s: type=%s(0x%llx) size=%lld\\n",
+                     path, diag_fs_name(magic), magic, fsz);
+          }
+
+          struct DiagXfrmSnap {
+              int readable;
+              int err;
+              int count;
+              char keys[48][48];
+              unsigned long long vals[48];
+          };
+
+          static void diag_xfrm_snap(struct DiagXfrmSnap *s) {
+              memset(s, 0, sizeof(*s));
+              FILE *f = fopen("/proc/net/xfrm_stat", "r");
+              if (!f) {
+                  s->err = errno;
+                  return;
+              }
+              s->readable = 1;
+              char line[128];
+              while (s->count < 48 && fgets(line, sizeof(line), f) != NULL) {
+                  char key[48];
+                  unsigned long long val = 0;
+                  if (sscanf(line, "%47s %llu", key, &val) == 2) {
+                      memcpy(s->keys[s->count], key, sizeof(key));
+                      s->vals[s->count] = val;
+                      s->count++;
+                  }
+              }
+              fclose(f);
+          }
+
+          static void diag_xfrm_diff(const struct DiagXfrmSnap *before,
+                                     const struct DiagXfrmSnap *after) {
+              if (!before->readable || !after->readable) {
+                  printf("[diag] xfrm_stat: unreadable (before_err=%d after_err=%d)\\n",
+                         before->err, after->err);
+                  return;
+              }
+              int changed = 0;
+              for (int i = 0; i < after->count; i++) {
+                  unsigned long long bval = 0;
+                  int found = 0;
+                  for (int j = 0; j < before->count; j++) {
+                      if (strcmp(after->keys[i], before->keys[j]) == 0) {
+                          bval = before->vals[j];
+                          found = 1;
+                          break;
+                      }
+                  }
+                  if (found && after->vals[i] != bval) {
+                      long long delta = (long long)(after->vals[i] - bval);
+                      printf("[diag] xfrm_stat delta: %s %llu -> %llu (%+lld)\\n",
+                             after->keys[i], bval, after->vals[i], delta);
+                      changed++;
+                  }
+              }
+              if (!changed)
+                  printf("[diag] xfrm_stat: readable, no counter changed (%d keys)\\n",
+                         after->count);
+          }
+          """
+
+              if "diag_xfrm_diff" in exp:
+                  print("[ALREADY] exp.c patch_helper diagnostics already present")
+              else:
+                  ph = find_func(exp, r'static\s+int\s+patch_helper\s*\(\s*void\s*\)\s*\{')
+                  if ph is None:
+                      show_context("exp.c patch_helper() signature", exp, "patch_helper")
+                  else:
+                      ph_start, ph_brace, ph_end = ph
+                      body = exp[ph_start:ph_end]
+                      call_pat = re.compile(r'int\s+ret\s*=\s*patch_file_cbc\s*\(\s*kCrashDump\s*,[^;]+;')
+                      ver_pat = re.compile(r'uint8_t\s+verify\s*\[\s*16\s*\]\s*;')
+                      cm = call_pat.search(body)
+                      vm = ver_pat.search(body)
+                      if not cm or not vm:
+                          show_context("exp.c patch_helper() verify block", body, "verify")
+                      else:
+                          if_m = re.search(r'if\s*\(\s*vfd\s*>=\s*0\s*\)\s*\{', body[vm.start():])
+                          if not if_m:
+                              show_context("exp.c patch_helper() if (vfd >= 0)", body, "vfd")
+                          else:
+                              if_open = vm.start() + if_m.end() - 1
+                              if_close = find_block_end(body, if_open)
+                              if if_close == -1:
+                                  show_context("exp.c patch_helper() brace match", body, "vfd")
+                              else:
+                                  name_var = "cd_base" if "cd_base" in body else "kCrashDump"
+                                  new_verify = f"""uint8_t verify[16];
+              memset(verify, 0, sizeof(verify));
+              int vfd = open(kCrashDump, O_RDONLY);
+              if (vfd < 0) {{
+                  printf("[diag] open %s for verify failed errno=%d(%s)\\n",
+                         {name_var}, errno, strerror(errno));
+              }} else {{
+                  int matched = 0;
+                  ssize_t last_n = -1;
+                  int delay_ms = 0;
+                  for (int w = 0; w <= 10; w++) {{
+                      if (w > 0) usleep(10000);
+                      delay_ms = w * 10;
+                      last_n = pread(vfd, verify, 16, 16);
+                      if (last_n == 16 && memcmp(verify, g_helper_data + 16, 16) == 0) {{
+                          matched = 1;
+                          break;
+                      }}
+                  }}
+                  close(vfd);
+                  if (matched) {{
+                      if (delay_ms > 0)
+                          printf("patch: %s verified after %dms delay\\n", {name_var}, delay_ms);
+                  }} else {{
+                      struct DiagXfrmSnap xs_after;
+                      diag_xfrm_snap(&xs_after);
+                      printf("patch: %s verify mismatch after 100ms (n=%zd)\\n", {name_var}, last_n);
+                      printf("  expect:");
+                      for (int k = 0; k < 16; k++)
+                          printf(" %02x", (uint8_t)g_helper_data[16 + k]);
+                      printf("\\n  got:   ");
+                      if (last_n == 16) {{
+                          for (int k = 0; k < 16; k++)
+                              printf(" %02x", verify[k]);
+                      }} else {{
+                          printf(" (short read n=%zd)", last_n);
+                      }}
+                      if (g_cd_orig && g_cd_padded >= 32) {{
+                          printf("\\n  orig:  ");
+                          for (int k = 0; k < 16; k++)
+                              printf(" %02x", (uint8_t)g_cd_orig[16 + k]);
+                      }}
+                      printf("\\n");
+                      if (last_n == 16 && g_cd_orig && g_cd_padded >= 32) {{
+                          if (memcmp(verify, g_cd_orig + 16, 16) == 0)
+                              printf("[diag] got == orig (write did NOT land in page cache)\\n");
+                          else
+                              printf("[diag] got != orig && got != expect (page cache modified, check offset/IV/key)\\n");
+                      }}
+                      diag_print_fs(kCrashDump);
+          #if defined(__aarch64__)
+                      diag_print_fs("/system/lib64/libc++.so");
+                      diag_print_fs("/system/lib64/libbase.so");
+          #else
+                      diag_print_fs("/system/lib/libc++.so");
+                      diag_print_fs("/system/lib/libbase.so");
+          #endif
+                      diag_xfrm_diff(&xs_before, &xs_after);
+                      printf("patch: %s verification failed\\n", {name_var});
+                      printf("patch: DEVICE NOT VULNERABLE\\n");
+                      return -1;
+                  }}
+              }}"""
+                                  new_body = body[:vm.start()] + new_verify + body[if_close + 1:]
+                                  new_body = (
+                                      new_body[:cm.start()]
+                                      + "struct DiagXfrmSnap xs_before;\n    diag_xfrm_snap(&xs_before);\n    "
+                                      + new_body[cm.start():]
+                                  )
+                                  exp = exp[:ph_start] + diag_helpers + "\n" + new_body + exp[ph_end:]
+                                  exp, inc_sf = ensure_include(exp, "sys/statfs.h")
+                                  print(f"[PATCHED] exp.c patch_helper() retry/hex/statfs/xfrm_stat (added statfs.h={inc_sf})")
+
+              # 1b. detect_ko_target() + setup() (paired so no unused helper causes -Werror)
+              if "watch7-diag build v7" in exp and "is_skip_vendor_lib" in exp:
+                  print("[ALREADY] exp.c detect_ko_target/setup v7 patch already present")
+              else:
+                  dkt = find_func(exp, r'static\s+const\s+char\s*\*\s*detect_ko_target\s*\(\s*size_t\s+\w+\s*\)\s*\{')
+                  sup = find_func(exp, r'static\s+int\s+setup\s*\(\s*int\s+\w+\s*,\s*char\s*\*\*\s*\w+\s*\)\s*\{')
+                  if dkt is None or sup is None:
+                      if dkt is None:
+                          show_context("exp.c detect_ko_target()", exp, "detect_ko_target")
+                      if sup is None:
+                          show_context("exp.c setup()", exp, "found ko_target")
+                  else:
+                      s_body = exp[sup[0]:sup[2]]
+                      call_dkt = re.search(r'(const\s+char\s*\*\s*ko_target\s*=\s*detect_ko_target\s*\(\s*g_ko_len\s*\)\s*;)', s_body)
+                      if not call_dkt:
+                          show_context("exp.c setup() detect_ko_target call", s_body, "detect_ko_target")
+                      else:
+                          has_ko_resolvers = ("read_device_versions(" in exp and "select_ko_image(" in exp)
+                          if has_ko_resolvers:
+                              resolve_body = """    int kmi = 0, major = 0, minor = 0, candidates = 0, exact = 0;
+              if (read_device_versions(&kmi, &major, &minor) == 0) {
+                  const struct KoImage *ko = select_ko_image(kmi, major, minor, &candidates, &exact);
+                  if (ko && ko->end > ko->start) {
+                      size_t len = (size_t)(ko->end - ko->start);
+                      return (len + 15u) & ~(size_t)15u;
+                  }
+              }
+              return 65536u;"""
+                          else:
+                              resolve_body = "    return 65536u;"
+
+                          new_dkt = f"""static int is_skip_vendor_lib(const char *name) {{
+              static const char *const skip_prefixes[] = {{
+                  "libc.", "libm.", "libdl.", "liblog", "libbase", "libutils",
+                  "libc++", "libstdc++", "libcrypto", "libssl", "libz.",
+                  "libbinder", "libhwbinder", "libhidl", "libEGL", "libGLES",
+                  "libvulkan", "libmali", "libexynos", "libgralloc", "libion",
+                  "libdmabuf", "libandroid", "libhardware", "libui", "libgui",
+                  "libsec", "libsamsung", "libsensor", "libbluetooth", "libbt",
+                  "libwifi", "libwpa", "libaudio", "libcamera", "libdrm",
+                  "libkeymaster", "libkeymint", "libgatekeeper", "libtee", "libtz",
+                  "libprotobuf", "libsqlite", "libexpat", "libnfc", "libril",
+              }};
+              for (size_t i = 0; i < sizeof(skip_prefixes) / sizeof(skip_prefixes[0]); i++) {{
+                  if (strncmp(name, skip_prefixes[i], strlen(skip_prefixes[i])) == 0)
+                      return 1;
+              }}
+              return 0;
+          }}
+
+          static size_t resolve_expected_ko_len(void) {{
+          {resolve_body}
+          }}
+
+          static const char *detect_ko_target(size_t ko_len) {{
+              static char scanned_path[62];
+          #if defined(__aarch64__)
+              static const char *const vendor_dir = "/vendor/lib64";
+              static const char *const candidates[] = {{
+                  "/vendor/lib64/libbinderdebug.so",
+                  "/vendor/lib64/libstagefrighthw.so",
+                  "/vendor/lib64/libstagefright_aidl_bufferpool2.so",
+                  "/vendor/lib64/libstagefright_softomx.so",
+                  "/vendor/lib64/libstagefright_omx.so",
+                  "/vendor/lib64/libstagefright_omx_utils.so",
+                  "/vendor/lib64/libstagefright_xmlparser.so",
+                  "/vendor/lib64/libcodec2_soft_common.so",
+                  "/vendor/lib64/libcodec2_store_defaults.so",
+                  "/vendor/lib64/libeffectsconfig.so",
+                  "/vendor/lib64/libexif.so",
+                  "/vendor/lib64/libtinyxml2.so",
+              }};
+          #else
+              static const char *const vendor_dir = "/vendor/lib";
+              static const char *const candidates[] = {{
+                  "/vendor/lib/libbinderdebug.so",
+                  "/vendor/lib/libstagefrighthw.so",
+                  "/vendor/lib/libstagefright_aidl_bufferpool2.so",
+                  "/vendor/lib/libstagefright_softomx.so",
+                  "/vendor/lib/libstagefright_omx.so",
+                  "/vendor/lib/libstagefright_omx_utils.so",
+                  "/vendor/lib/libstagefright_xmlparser.so",
+                  "/vendor/lib/libcodec2_soft_common.so",
+                  "/vendor/lib/libcodec2_store_defaults.so",
+                  "/vendor/lib/libeffectsconfig.so",
+                  "/vendor/lib/libexif.so",
+                  "/vendor/lib/libtinyxml2.so",
+              }};
+          #endif
+              size_t min_len = ko_len > 0 ? ko_len : 65536u;
+              for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {{
+                  struct stat st;
+                  if (stat(candidates[i], &st) == 0 && S_ISREG(st.st_mode) && (size_t)st.st_size >= min_len) {{
+                      printf("[diag] matched ko candidate: %s (%zu bytes >= %zu)\\n",
+                             candidates[i], (size_t)st.st_size, min_len);
+                      return candidates[i];
+                  }}
+                  printf("ko target candidate %s missing or too small for %zu-byte module\\n",
+                         candidates[i], min_len);
+              }}
+
+              DIR *dir = opendir(vendor_dir);
+              if (!dir) {{
+                  printf("[diag] opendir %s failed errno=%d(%s)\\n",
+                         vendor_dir, errno, strerror(errno));
+                  return candidates[0];
+              }}
+              struct dirent *ent;
+              size_t best_size = 0;
+              int shown = 0;
+              scanned_path[0] = '\\0';
+              while ((ent = readdir(dir)) != NULL) {{
+                  const char *name = ent->d_name;
+                  size_t nlen = strlen(name);
+                  if (nlen < 6 || strcmp(name + nlen - 3, ".so") != 0)
+                      continue;
+                  if (is_skip_vendor_lib(name))
+                      continue;
+                  char full[512];
+                  int written = snprintf(full, sizeof(full), "%s/%s", vendor_dir, name);
+                  if (written <= 0 || written >= 61)
+                      continue;
+                  struct stat st;
+                  if (stat(full, &st) != 0 || !S_ISREG(st.st_mode))
+                      continue;
+                  size_t fsz = (size_t)st.st_size;
+                  if (fsz < min_len || fsz > 512u * 1024u)
+                      continue;
+                  if (shown < 10) {{
+                      printf("[diag] vendor candidate: %s (%zu bytes)\\n", full, fsz);
+                      shown++;
+                  }}
+                  if (best_size == 0 || fsz < best_size) {{
+                      best_size = fsz;
+                      memcpy(scanned_path, full, (size_t)written + 1);
+                  }}
+              }}
+              closedir(dir);
+              if (scanned_path[0] != '\\0') {{
+                  printf("ko target auto-scanned: %s (%zu bytes >= %zu)\\n",
+                         scanned_path, best_size, min_len);
+                  return scanned_path;
+              }}
+              return candidates[0];
+          }}"""
+
+                          new_s_body = (
+                              s_body[:call_dkt.start()]
+                              + 'printf("=== watch7-diag build v7 ===\\n");\n    if (g_ko_len == 0)\n        g_ko_len = resolve_expected_ko_len();\n    '
+                              + s_body[call_dkt.start():]
+                          )
+                          slot_pat = re.compile(
+                              r'(#else\b.*?libcxx_arm_ko_target_off\s*;\s*strncpy\s*\(\s*slot\s*,\s*ko_target\s*,\s*)63(\s*\)\s*;\s*slot\s*\[\s*)63(\s*\]\s*=\s*\'\\0\'\s*;\s*slot\s*=\s*libcxx_thumb_data\s*\+\s*libcxx_thumb_ko_target_off\s*;\s*strncpy\s*\(\s*slot\s*,\s*ko_target\s*,\s*)63(\s*\)\s*;\s*slot\s*\[\s*)63(\s*\]\s*=\s*\'\\0\'\s*;)',
+                              re.S,
+                          )
+                          new_s_body, n_slot = slot_pat.subn(r'\g<1>61\g<2>61\g<3>61\g<4>61\g<5>', new_s_body, count=1)
+
+                          if sup[0] > dkt[0]:
+                              exp = exp[:sup[0]] + new_s_body + exp[sup[2]:]
+                              exp = exp[:dkt[0]] + new_dkt + exp[dkt[2]:]
+                          else:
+                              exp = exp[:dkt[0]] + new_dkt + exp[dkt[2]:]
+                              exp = exp[:sup[0]] + new_s_body + exp[sup[2]:]
+                          exp, inc_dir = ensure_include(exp, "dirent.h")
+                          print(f"[PATCHED] exp.c detect_ko_target/setup v7 (added dirent.h={inc_dir}, slot61={n_slot}, ko_resolver={has_ko_resolvers})")
+
+              if exp != orig_exp:
+                  exp_path.write_text(exp, encoding="utf-8")
+
+          # =====================================================================
+          # 2. Patch app/src/main/jniLibs/bootstrap.c (BakaSU/3rd-party CLI compat)
+          # =====================================================================
+          boot_path = pathlib.Path("app/src/main/jniLibs/bootstrap.c")
+          if not boot_path.exists():
+              print("[MISMATCH] app/src/main/jniLibs/bootstrap.c not found")
+          else:
+              boot = boot_path.read_text(encoding="utf-8")
+              if "late-load --help" in boot:
+                  print("[ALREADY] bootstrap.c late-load --package-name auto-detect already present")
+              else:
+                  pat = re.compile(
+                      r'if\s*\(\s*run_ctx\(\s*NULL\s*,\s*\(char\s*\*\[\]\)\{\s*KSUD_STAGE\s*,\s*"late-load"\s*,\s*"--package-name"\s*,\s*su_manager\s*,\s*NULL\s*\}\s*\)\s*==\s*0\s*\)\s*\{'
+                  )
+                  repl = """int ksud_rc;
+              {
+                  int use_pkg_flag = 1;
+                  FILE *hf = popen(KSUD_STAGE " late-load --help 2>&1", "r");
+                  if (hf) {
+                      char hbuf[2048];
+                      size_t hn = fread(hbuf, 1, sizeof(hbuf) - 1, hf);
+                      pclose(hf);
+                      hbuf[hn] = '\\0';
+                      if (hn > 0 && strstr(hbuf, "--package-name") == NULL)
+                          use_pkg_flag = 0;
+                  }
+                  if (use_pkg_flag) {
+                      ksud_rc = run_ctx(NULL, (char *[]){ KSUD_STAGE, "late-load", "--package-name", su_manager, NULL });
+                  } else {
+                      ksud_rc = run_ctx(NULL, (char *[]){ KSUD_STAGE, "late-load", NULL });
+                  }
+              }
+              if (ksud_rc == 0) {"""
+                  # Use lambda so re.subn never interprets '\\0' escape inside repl
+                  new_boot, n_boot = pat.subn(lambda _m: repl, boot, count=1)
+                  if n_boot == 1:
+                      boot_path.write_text(new_boot, encoding="utf-8")
+                      print("[PATCHED] bootstrap.c late-load --package-name auto-detect")
+                  else:
+                      show_context("bootstrap.c late-load call", boot, "late-load")
+          PYEOF
+          echo "[*] Verification grep on patched exp.c:"
+          grep -n "watch7-diag\|resolve_expected_ko_len\|diag_xfrm_diff\|verified after" app/src/main/jniLibs/exp.c || true
+
+      - name: Build WearDirtyFrag APK
+        env:
+          KEYSTORE_FILE: ${{ github.workspace }}/app/keystore.jks
+        run: |
+          chmod +x ./gradlew
+          ./gradlew :app:assembleRelease
+          ls -lh app/build/outputs/apk/release/WearDirtyFrag.apk
+
+      - name: Stage WearDirtyFrag release asset
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          cp app/build/outputs/apk/release/WearDirtyFrag.apk "WearDirtyFrag-${GITHUB_REF_NAME}.apk"
+          ls -lh WearDirtyFrag-*.apk
+
+      - name: Upload WearDirtyFrag APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: WearDirtyFrag-Watch7-APK
+          path: |
+            app/build/outputs/apk/release/WearDirtyFrag.apk
+            app/src/main/jniLibs/ko/dfroot-android14-6.1.ko
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v1
+        with:
+          files: WearDirtyFrag-*.apk
+          generate_release_notes: true
+
+  # =========================================================================
+  # 并行任务：编译 32 位 armeabi-v7a 三星 KDP 版 KernelSU 管理器
+  # 直接使用 NDK clang 交叉编译 Rust (绕开 cargo-ndk v4 参数冲突 panic)
+  # 含共享证书哈希绑定，continue-on-error: true 确保绝不影响 WearDirtyFrag 主出包
+  # =========================================================================
+  gen-samsung-ksu-key:
+    name: Samsung KSU / Generate Signing Key
+    if: ${{ github.event_name != 'pull_request' && (github.event.inputs.build_samsung_ksu_32bit == null || github.event.inputs.build_samsung_ksu_32bit == 'true') }}
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    outputs:
+      cert_size_hex: ${{ steps.keygen.outputs.cert_size_hex }}
+      cert_hash: ${{ steps.keygen.outputs.cert_hash }}
+    steps:
+      - name: Prepare PKCS12 keystore (reuse KEYSTORE_BASE64 if set) and compute certificate size/SHA-256
+        id: keygen
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD_SECRET: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS_SECRET: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD_SECRET: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          mkdir -p ksu-key
+          KS_PASS="${KEYSTORE_PASSWORD_SECRET:-dirtyfrag}"
+          KS_ALIAS="${KEY_ALIAS_SECRET:-dirtyfrag}"
+          KS_KEY_PASS="${KEY_PASSWORD_SECRET:-$KS_PASS}"
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | tr -d ' \t\r\n' | base64 --decode > ksu-key/src.jks
+            keytool -exportcert -keystore ksu-key/src.jks \
+              -storepass "$KS_PASS" -alias "$KS_ALIAS" -file ksu-key/ksu_cert.der
+            keytool -importkeystore -noprompt \
+              -srckeystore ksu-key/src.jks -srcstorepass "$KS_PASS" \
+              -srcalias "$KS_ALIAS" -srckeypass "$KS_KEY_PASS" \
+              -destkeystore ksu-key/ksu_watch7.p12 -deststoretype PKCS12 \
+              -deststorepass ksuwatch7 -destkeypass ksuwatch7 -destalias ksuwatch7
+            echo "[*] Reused fixed KEYSTORE_BASE64 for Samsung KSU Manager (supports in-place updates)."
+          else
+            openssl req -x509 -newkey rsa:2048 -nodes \
+              -keyout ksu-key/ksu_key.pem -out ksu-key/ksu_cert.pem -days 10000 \
+              -subj "/CN=Watch7-Samsung-KSU"
+            openssl x509 -in ksu-key/ksu_cert.pem -outform DER -out ksu-key/ksu_cert.der
+            openssl pkcs12 -export -in ksu-key/ksu_cert.pem -inkey ksu-key/ksu_key.pem \
+              -out ksu-key/ksu_watch7.p12 -name ksuwatch7 -passout pass:ksuwatch7
+            echo "[*] Generated temporary PKCS12 keystore for Samsung KSU Manager."
+          fi
+          CERT_SIZE=$(stat -c%s ksu-key/ksu_cert.der)
+          CERT_SIZE_HEX=$(printf '0x%x' "$CERT_SIZE")
+          CERT_HASH=$(sha256sum ksu-key/ksu_cert.der | awk '{print $1}')
+          echo "cert_size_hex=$CERT_SIZE_HEX" >> "$GITHUB_OUTPUT"
+          echo "cert_hash=$CERT_HASH" >> "$GITHUB_OUTPUT"
+          echo "[*] Cert size: $CERT_SIZE ($CERT_SIZE_HEX), SHA-256: $CERT_HASH"
+
+      - name: Upload shared KSU keystore
+        uses: actions/upload-artifact@v7
+        with:
+          name: Samsung-KSU-Watch7-Key
+          path: ksu-key/ksu_watch7.p12
+
+  build-samsung-ksu-lkm:
+    name: Samsung KSU / LKM (android14-6.1 KDP)
+    needs: gen-samsung-ksu-key
+    if: ${{ needs.gen-samsung-ksu-key.result == 'success' && needs.gen-samsung-ksu-key.outputs.cert_hash != '' }}
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/ylarod/ddk-min:android14-6.1-20260828
+      options: --privileged
+    steps:
+      - name: Checkout Samsung KernelSU fork (no git required inside container)
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ github.event.inputs.ksu_repo || 'diabl0w/KernelSU' }}
+          ref: ${{ github.event.inputs.ksu_ref || '' }}
+          path: ksu-src
+          fetch-depth: 1
+
+      - name: Build Samsung KDP kernelsu.ko for android14-6.1
+        env:
+          CERT_SIZE_HEX: ${{ needs.gen-samsung-ksu-key.outputs.cert_size_hex }}
+          CERT_HASH: ${{ needs.gen-samsung-ksu-key.outputs.cert_hash }}
+        run: |
+          cd ksu-src/kernel
+          make -C "$KDIR" M="$(pwd)" ARCH=arm64 LLVM=1 \
+            CONFIG_KSU=m \
+            KSU_EXPECTED_SIZE="$CERT_SIZE_HEX" \
+            KSU_EXPECTED_HASH="$CERT_HASH" \
+            modules
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cp kernelsu.ko "$GITHUB_WORKSPACE/out/android14-6.1_kernelsu.ko"
+          ls -lh "$GITHUB_WORKSPACE/out/android14-6.1_kernelsu.ko"
+
+      - name: Upload Samsung KSU LKM
+        uses: actions/upload-artifact@v7
+        with:
+          name: Samsung-KSU-Watch7-LKM
+          path: out/android14-6.1_kernelsu.ko
+
+  build-samsung-ksu-32bit-manager:
+    name: Samsung KSU / 32-bit Manager APK (armeabi-v7a)
+    needs: [gen-samsung-ksu-key, build-samsung-ksu-lkm]
+    if: ${{ needs.build-samsung-ksu-lkm.result == 'success' }}
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout Samsung KernelSU fork
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ github.event.inputs.ksu_repo || 'diabl0w/KernelSU' }}
+          ref: ${{ github.event.inputs.ksu_ref || '' }}
+          path: ksu-src
+          fetch-depth: 1
+
+      - name: Download shared keystore and LKM
+        uses: actions/download-artifact@v7
+        with:
+          pattern: Samsung-KSU-Watch7-*
+          merge-multiple: true
+          path: lkm-stage
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Rust target armv7-linux-androideabi
+        run: |
+          rustup target add armv7-linux-androideabi
+          rustc --version
+          cargo --version
+
+      - name: Prepare 32-bit ksud assets and compile armv7 libksud.so (direct NDK clang, API 28+)
+        run: |
+          mkdir -p ksu-src/userspace/ksud/bin/aarch64 ksu-src/userspace/ksud/bin/arm
+          cp lkm-stage/android14-6.1_kernelsu.ko ksu-src/userspace/ksud/bin/aarch64/android14-6.1_kernelsu.ko
+          cp lkm-stage/android14-6.1_kernelsu.ko ksu-src/userspace/ksud/bin/arm/android14-6.1_kernelsu.ko
+          python3 - <<'PYEOF'
+          import pathlib, re
+
+          # 1. Fix assets.rs: allow target_arch = "arm" alongside "aarch64"
+          p_assets = pathlib.Path("ksu-src/userspace/ksud/src/assets.rs")
+          if p_assets.exists():
+              txt = p_assets.read_text(encoding="utf-8")
+              if 'target_arch = "arm"' not in txt:
+                  new_txt, n = re.subn(
+                      r'target_arch\s*=\s*"aarch64"',
+                      'any(target_arch = "aarch64", target_arch = "arm")',
+                      txt,
+                  )
+                  p_assets.write_text(new_txt, encoding="utf-8")
+                  print(f"[*] Patched assets.rs for 32-bit arm target ({n} replacements)")
+
+          # 2. Fix module.rs: tv_nsec is i32 on 32-bit arm, u32.into() fails with E0277
+          p_mod = pathlib.Path("ksu-src/userspace/ksud/src/module.rs")
+          if p_mod.exists():
+              txt = p_mod.read_text(encoding="utf-8")
+              new_txt, n = re.subn(
+                  r'remaining\.subsec_nanos\(\)\.into\(\)',
+                  'remaining.subsec_nanos() as _',
+                  txt,
+              )
+              if n > 0:
+                  p_mod.write_text(new_txt, encoding="utf-8")
+                  print(f"[*] Patched module.rs tv_nsec cast for 32-bit arm ({n} replacements)")
+
+          # 3. Fix ksucalls.rs sigsys_handler for 32-bit arm (set arm_r0 = -EPERM)
+          p_kc = pathlib.Path("ksu-src/userspace/ksud/src/ksucalls.rs")
+          if p_kc.exists():
+              kc_txt = p_kc.read_text(encoding="utf-8")
+              if 'target_arch = "arm"' not in kc_txt and '(*ucontext).uc_mcontext.regs[0]' in kc_txt:
+                  arm_block = (
+                      '#[cfg(target_arch = "aarch64")]\n'
+                      '        {\n'
+                      '            (*ucontext).uc_mcontext.regs[0] = (-libc::EPERM) as u64;\n'
+                      '        }\n'
+                      '        #[cfg(target_arch = "arm")]\n'
+                      '        {\n'
+                      '            (*ucontext).uc_mcontext.arm_r0 = (-libc::EPERM) as libc::c_ulong;\n'
+                      '        }'
+                  )
+                  kc_new, n = re.subn(
+                      r'#\[cfg\(target_arch\s*=\s*"aarch64"\)\]\s*\{\s*\(\*ucontext\)\.uc_mcontext\.regs\[0\]\s*=\s*\(-libc::EPERM\)\s*as\s*u64;\s*\}',
+                      arm_block,
+                      kc_txt,
+                      count=1,
+                  )
+                  if n > 0:
+                      p_kc.write_text(kc_new, encoding="utf-8")
+                      print("[*] Patched ksucalls.rs sigsys_handler for 32-bit arm (arm_r0)")
+          PYEOF
+
+          # Select NDK (prefer preinstalled NDK 27-30) and resolve API 28+ armv7a clang directly
+          NDK_DIR=$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -n 1)
+          TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CLANG=""
+          for api in 28 29 30 31 33 34; do
+            if [ -x "$TOOLCHAIN/armv7a-linux-androideabi${api}-clang" ]; then
+              CLANG="$TOOLCHAIN/armv7a-linux-androideabi${api}-clang"
+              break
+            fi
+          done
+          if [ -z "$CLANG" ]; then
+            echo "[!] Could not find armv7a-linux-androideabi{28..34}-clang in $TOOLCHAIN"
+            ls -la "$TOOLCHAIN"/armv7a-linux-androideabi*-clang || true
+            exit 1
+          fi
+          echo "[*] Using NDK: $NDK_DIR"
+          echo "[*] Using Clang: $CLANG"
+
+          SYSROOT="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+          echo "[*] Using Sysroot: $SYSROOT"
+          ls -la "$SYSROOT/usr/include/linux/ioctl.h" "$SYSROOT/usr/include/arm-linux-androideabi/asm/ioctl.h"
+
+          export ANDROID_NDK_HOME="$NDK_DIR"
+          export ANDROID_NDK_ROOT="$NDK_DIR"
+          export CC_armv7_linux_androideabi="$CLANG"
+          export CXX_armv7_linux_androideabi="${CLANG}++"
+          export AR_armv7_linux_androideabi="$TOOLCHAIN/llvm-ar"
+          export RANLIB_armv7_linux_androideabi="$TOOLCHAIN/llvm-ranlib"
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$CLANG"
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_AR="$TOOLCHAIN/llvm-ar"
+          # Crucial for bindgen in userspace/ksud/build.rs so libclang finds NDK asm/ioctl.h instead of host /usr/include
+          export BINDGEN_EXTRA_CLANG_ARGS_armv7_linux_androideabi="--target=armv7a-linux-androideabi28 --sysroot=${SYSROOT} -isystem ${SYSROOT}/usr/include/arm-linux-androideabi -isystem ${SYSROOT}/usr/include"
+
+          # Quick pre-flight header check with NDK clang
+          printf '#include <linux/ioctl.h>\n' | "$CLANG" -E -x c - >/dev/null
+          echo "[*] Pre-flight NDK <linux/ioctl.h> header check passed."
+
+          if [ -f ksu-src/.cargo/config.toml ]; then
+            echo "[*] ksu-src/.cargo/config.toml:"
+            cat ksu-src/.cargo/config.toml
+          fi
+          cd ksu-src/userspace/ksud
+          cargo build --target armv7-linux-androideabi --release
+
+          # Cargo workspace puts output at ksu-src/target/... rather than userspace/ksud/target/...
+          KSUD_BIN=""
+          for cand in \
+            "$GITHUB_WORKSPACE/ksu-src/target/armv7-linux-androideabi/release/ksud" \
+            "$GITHUB_WORKSPACE/ksu-src/userspace/ksud/target/armv7-linux-androideabi/release/ksud"; do
+            if [ -f "$cand" ]; then
+              KSUD_BIN="$cand"
+              break
+            fi
+          done
+          if [ -z "$KSUD_BIN" ]; then
+            echo "[!] Built ksud binary not found! Searching ksu-src..."
+            find "$GITHUB_WORKSPACE/ksu-src" -maxdepth 5 -name ksud -type f || true
+            exit 1
+          fi
+          echo "[*] Found built ksud: $KSUD_BIN"
+
+          mkdir -p "$GITHUB_WORKSPACE/ksu-src/manager/app/src/main/jniLibs/armeabi-v7a"
+          cp "$KSUD_BIN" \
+             "$GITHUB_WORKSPACE/ksu-src/manager/app/src/main/jniLibs/armeabi-v7a/libksud.so"
+          file "$GITHUB_WORKSPACE/ksu-src/manager/app/src/main/jniLibs/armeabi-v7a/libksud.so"
+          ls -lh "$GITHUB_WORKSPACE/ksu-src/manager/app/src/main/jniLibs/armeabi-v7a/libksud.so"
+
+      - name: Patch manager Gradle and Manifest for armeabi-v7a and build signed APK
+        run: |
+          python3 - <<'PYEOF'
+          import pathlib, re
+
+          # 1. Switch ABI filters from arm64-v8a to armeabi-v7a (supports both double & single quotes)
+          has_legacy_pkg = False
+          for s in (
+              "ksu-src/manager/app/build.gradle.kts",
+              "ksu-src/manager/app/build.gradle",
+          ):
+              p = pathlib.Path(s)
+              if p.exists():
+                  t = p.read_text(encoding="utf-8")
+                  if "useLegacyPackaging" in t:
+                      has_legacy_pkg = True
+                  if "armeabi-v7a" not in t:
+                      new_t, n1 = re.subn(r'"arm64-v8a"', '"armeabi-v7a"', t)
+                      new_t, n2 = re.subn(r"'arm64-v8a'", "'armeabi-v7a'", new_t)
+                      p.write_text(new_t, encoding="utf-8")
+                      print(f"[*] Switched ABI filter to armeabi-v7a in {p} ({n1 + n2} replacements)")
+
+          # 2. Only inject extractNativeLibs="true" if Gradle does not already declare useLegacyPackaging
+          m = pathlib.Path("ksu-src/manager/app/src/main/AndroidManifest.xml")
+          if m.exists() and not has_legacy_pkg:
+              mt = m.read_text(encoding="utf-8")
+              if "extractNativeLibs" not in mt and "<application" in mt:
+                  mt_new = mt.replace("<application", '<application android:extractNativeLibs="true"', 1)
+                  m.write_text(mt_new, encoding="utf-8")
+                  print("[*] Injected android:extractNativeLibs=\"true\" into manager AndroidManifest.xml")
+          PYEOF
+
+          echo "[*] Manager Gradle files and abiFilters:"
+          ls -la ksu-src/manager/app/build.gradle* || true
+          grep -n -C 2 "abiFilters" ksu-src/manager/app/build.gradle* || true
+          cd ksu-src/manager
+          chmod +x ./gradlew
+          ./gradlew :app:assembleRelease || ./gradlew :app:assembleDebug
+
+          mkdir -p "$GITHUB_WORKSPACE/ksu-out"
+          APK_SRC=$(find app/build/outputs/apk/release -name "*.apk" 2>/dev/null | head -n 1 || true)
+          if [ -z "$APK_SRC" ]; then
+            APK_SRC=$(find app/build/outputs/apk -name "*.apk" 2>/dev/null | head -n 1 || true)
+          fi
+          if [ -z "$APK_SRC" ]; then
+            echo "[!] No APK generated under ksu-src/manager/app/build/outputs/apk"
+            exit 1
+          fi
+          echo "[*] Found built APK: $APK_SRC"
+
+          # Strip any existing META-INF signature entries before clean zipalign + apksigner v2 signing
+          python3 - "$APK_SRC" "$GITHUB_WORKSPACE/ksu-out/clean.apk" <<'PYEOF'
+          import sys, zipfile
+          src, dst = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(dst, "w") as zout:
+              for info in zin.infolist():
+                  fn = info.filename
+                  if fn.startswith("META-INF/") and (
+                      fn.endswith((".SF", ".RSA", ".DSA", ".EC")) or fn == "META-INF/MANIFEST.MF"
+                  ):
+                      continue
+                  data = zin.read(fn)
+                  zout.writestr(info, data)
+          print(f"[*] Cleaned APK for re-signing: {dst}")
+          PYEOF
+
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          "$BUILD_TOOLS/zipalign" -f -p 4 "$GITHUB_WORKSPACE/ksu-out/clean.apk" "$GITHUB_WORKSPACE/ksu-out/aligned.apk"
+          "$BUILD_TOOLS/apksigner" sign \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --ks "$GITHUB_WORKSPACE/lkm-stage/ksu_watch7.p12" \
+            --ks-type PKCS12 \
+            --ks-pass pass:ksuwatch7 \
+            --ks-key-alias ksuwatch7 \
+            --key-pass pass:ksuwatch7 \
+            --out "$GITHUB_WORKSPACE/ksu-out/Samsung-KernelSU-Watch7-32bit.apk" \
+            "$GITHUB_WORKSPACE/ksu-out/aligned.apk"
+          "$BUILD_TOOLS/apksigner" verify --verbose "$GITHUB_WORKSPACE/ksu-out/Samsung-KernelSU-Watch7-32bit.apk"
+          echo "[*] Native libs inside Samsung-KernelSU-Watch7-32bit.apk:"
+          unzip -l "$GITHUB_WORKSPACE/ksu-out/Samsung-KernelSU-Watch7-32bit.apk" | grep -E "lib/.*\.so" || true
+          ls -lh "$GITHUB_WORKSPACE/ksu-out/Samsung-KernelSU-Watch7-32bit.apk"
+
+      - name: Upload Samsung KernelSU 32-bit APK and ksud
+        uses: actions/upload-artifact@v7
+        with:
+          name: Samsung-KernelSU-Watch7-32bit-APK
+          path: |
+            ksu-out/Samsung-KernelSU-Watch7-32bit.apk
+            ksu-src/manager/app/src/main/jniLibs/armeabi-v7a/libksud.so
+            lkm-stage/android14-6.1_kernelsu.ko
