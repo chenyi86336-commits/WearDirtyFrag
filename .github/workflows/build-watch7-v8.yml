@@ -1,4 +1,4 @@
-name: Build WearDirtyFrag (Watch 7)
+name: Build WearDirtyFrag (Watch 7 v9)
 
 on:
   push:
@@ -37,6 +37,23 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+
+      - name: Apply watch7 selftest bundle (watch7-selftest.zip)
+        run: |
+          if [ ! -f watch7-selftest.zip ]; then
+            echo "[MISMATCH] watch7-selftest.zip missing at repo root"
+            exit 1
+          fi
+          rm -rf /tmp/w7bundle
+          mkdir -p /tmp/w7bundle
+          unzip -q -o watch7-selftest.zip -d /tmp/w7bundle
+          cp -f /tmp/w7bundle/app/src/main/jniLibs/watch7_selftest.c app/src/main/jniLibs/watch7_selftest.c
+          cp -f /tmp/w7bundle/app/src/main/jniLibs/CMakeLists.txt app/src/main/jniLibs/CMakeLists.txt
+          mkdir -p tests
+          cp -f /tmp/w7bundle/tests/* tests/
+          echo "[BUNDLE] applied:"
+          grep -n "watch7_selftest.c" app/src/main/jniLibs/CMakeLists.txt
+          ls -la tests
 
       - name: Build and run tests/ko_select_test.c
         run: |
@@ -145,6 +162,23 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+
+      - name: Apply watch7 selftest bundle (watch7-selftest.zip)
+        run: |
+          if [ ! -f watch7-selftest.zip ]; then
+            echo "[MISMATCH] watch7-selftest.zip missing at repo root"
+            exit 1
+          fi
+          rm -rf /tmp/w7bundle
+          mkdir -p /tmp/w7bundle
+          unzip -q -o watch7-selftest.zip -d /tmp/w7bundle
+          cp -f /tmp/w7bundle/app/src/main/jniLibs/watch7_selftest.c app/src/main/jniLibs/watch7_selftest.c
+          cp -f /tmp/w7bundle/app/src/main/jniLibs/CMakeLists.txt app/src/main/jniLibs/CMakeLists.txt
+          mkdir -p tests
+          cp -f /tmp/w7bundle/tests/* tests/
+          echo "[BUNDLE] applied:"
+          grep -n "watch7_selftest.c" app/src/main/jniLibs/CMakeLists.txt
+          ls -la tests
 
       - name: Setup signing keystore (fixed secret for in-place updates, or auto-generate)
         env:
