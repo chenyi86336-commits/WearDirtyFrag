@@ -14,6 +14,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Android
 import androidx.compose.material.icons.rounded.DeveloperBoard
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material.icons.rounded.Power
@@ -54,12 +55,14 @@ import androidx.wear.compose.material3.PagerScaffoldDefaults
 import androidx.wear.compose.material3.SurfaceTransformation
 import androidx.wear.compose.material3.SwitchButton
 import androidx.wear.compose.material3.Text
+import androidx.wear.compose.material3.lazy.TransformationSpec
 import androidx.wear.compose.material3.lazy.rememberTransformationSpec
 import kotlinx.coroutines.launch
 
 @Composable
 fun RootScreen(
     state: UiState,
+    onRefreshStatus: () -> Unit,
     onRunConfirmed: () -> Unit,
     onOpenProgress: () -> Unit,
     onOpenManager: () -> Unit,
@@ -69,6 +72,7 @@ fun RootScreen(
     onAutorunChange: (Boolean) -> Unit,
     onAutoRebootChange: (Boolean) -> Unit,
     onModulesChange: (Boolean) -> Unit,
+    onPartitionsReadOnlyChange: (Boolean) -> Unit,
     onHideWarningsChange: (Boolean) -> Unit,
     onOpenAbout: () -> Unit,
     pendingReturnHome: Boolean = false,
@@ -106,55 +110,61 @@ fun RootScreen(
         ) { page ->
             AnimatedPage(pageIndex = page, pagerState = pager) {
                 when (page) {
-                    0 -> WearScreenList(
-                        title = stringResource(R.string.home_page),
-                        listState = homeListState,
-                        bottomInset = 20.dp,
-                    ) { transformationSpec ->
-                        item(key = "status-card", contentType = "status-card") {
-                            StatusCard(
-                                state = state,
-                                onRunConfirmed = onRunConfirmed,
-                                onOpenProgress = onOpenProgress,
-                                onOpenManager = onOpenManager,
-                                onPickSuManager = onPickSuManager,
-                                onRequestPackageVisibility = onRequestPackageVisibility,
-                                transformation = SurfaceTransformation(transformationSpec),
-                                modifier = buttonListItem(transformationSpec),
-                            )
-                        }
-                        item(key = "device-info-header", contentType = "section-header") {
-                            HomeSectionHeader(
-                                title = stringResource(R.string.device_info),
-                                spec = transformationSpec,
-                            )
-                        }
-                        item(key = "device-model", contentType = "device-row") {
-                            HomeDeviceRow(
-                                label = stringResource(R.string.device_model),
-                                value = model,
-                                transformation = SurfaceTransformation(transformationSpec),
-                                modifier = cardListItem(transformationSpec),
-                            )
-                        }
-                        item(key = "device-kernel", contentType = "device-row-multiline") {
-                            HomeDeviceRow(
-                                label = stringResource(R.string.device_kernel),
-                                value = kernel,
-                                transformation = SurfaceTransformation(transformationSpec),
-                                modifier = cardListItem(transformationSpec),
-                                icon = Icons.Rounded.DeveloperBoard,
-                                multilineValue = true,
-                            )
-                        }
-                        item(key = "device-android", contentType = "device-row") {
-                            HomeDeviceRow(
-                                label = stringResource(R.string.device_android),
-                                value = androidVersion,
-                                transformation = SurfaceTransformation(transformationSpec),
-                                modifier = cardListItem(transformationSpec),
-                                icon = Icons.Rounded.Android,
-                            )
+                    0 -> WearPullToRefreshBox(
+                        isRefreshing = state.refreshingStatus,
+                        onRefresh = onRefreshStatus,
+                        enabled = !state.running,
+                    ) {
+                        WearScreenList(
+                            title = stringResource(R.string.home_page),
+                            listState = homeListState,
+                            bottomInset = 20.dp,
+                        ) { transformationSpec ->
+                            item(key = "status-card", contentType = "status-card") {
+                                StatusCard(
+                                    state = state,
+                                    onRunConfirmed = onRunConfirmed,
+                                    onOpenProgress = onOpenProgress,
+                                    onOpenManager = onOpenManager,
+                                    onPickSuManager = onPickSuManager,
+                                    onRequestPackageVisibility = onRequestPackageVisibility,
+                                    transformation = SurfaceTransformation(transformationSpec),
+                                    modifier = buttonListItem(transformationSpec),
+                                )
+                            }
+                            item(key = "device-info-header", contentType = "section-header") {
+                                HomeSectionHeader(
+                                    title = stringResource(R.string.device_info),
+                                    spec = transformationSpec,
+                                )
+                            }
+                            item(key = "device-model", contentType = "device-row") {
+                                HomeDeviceRow(
+                                    label = stringResource(R.string.device_model),
+                                    value = model,
+                                    transformation = SurfaceTransformation(transformationSpec),
+                                    modifier = cardListItem(transformationSpec),
+                                )
+                            }
+                            item(key = "device-kernel", contentType = "device-row-multiline") {
+                                HomeDeviceRow(
+                                    label = stringResource(R.string.device_kernel),
+                                    value = kernel,
+                                    transformation = SurfaceTransformation(transformationSpec),
+                                    modifier = cardListItem(transformationSpec),
+                                    icon = Icons.Rounded.DeveloperBoard,
+                                    multilineValue = true,
+                                )
+                            }
+                            item(key = "device-android", contentType = "device-row") {
+                                HomeDeviceRow(
+                                    label = stringResource(R.string.device_android),
+                                    value = androidVersion,
+                                    transformation = SurfaceTransformation(transformationSpec),
+                                    modifier = cardListItem(transformationSpec),
+                                    icon = Icons.Rounded.Android,
+                                )
+                            }
                         }
                     }
                     else -> RootSettingsPage(
@@ -165,6 +175,7 @@ fun RootScreen(
                         onAutorunChange = onAutorunChange,
                         onAutoRebootChange = onAutoRebootChange,
                         onModulesChange = onModulesChange,
+                        onPartitionsReadOnlyChange = onPartitionsReadOnlyChange,
                         onHideWarningsChange = onHideWarningsChange,
                         onOpenAbout = onOpenAbout,
                     )
@@ -191,10 +202,12 @@ private fun RootSettingsPage(
     onAutorunChange: (Boolean) -> Unit,
     onAutoRebootChange: (Boolean) -> Unit,
     onModulesChange: (Boolean) -> Unit,
+    onPartitionsReadOnlyChange: (Boolean) -> Unit,
     onHideWarningsChange: (Boolean) -> Unit,
     onOpenAbout: () -> Unit,
 ) {
     var showHideWarningsConfirmation by rememberSaveable { mutableStateOf(false) }
+    var showDisablePartitionsReadOnlyConfirmation by rememberSaveable { mutableStateOf(false) }
     val dialogSpec = rememberTransformationSpec()
 
     WearScreenList(
@@ -269,6 +282,41 @@ private fun RootSettingsPage(
                             else R.string.modules_disabled,
                         ),
                         maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
+                transformation = SurfaceTransformation(transformationSpec),
+                modifier = buttonListItem(transformationSpec),
+            )
+        }
+        item(key = "partitions-read-only", contentType = "switch-button") {
+            SwitchButton(
+                checked = state.partitionsReadOnly,
+                onCheckedChange = { checked ->
+                    if (checked) onPartitionsReadOnlyChange(true)
+                    else showDisablePartitionsReadOnlyConfirmation = true
+                },
+                icon = {
+                    Icon(
+                        imageVector = Icons.Rounded.Lock,
+                        contentDescription = null,
+                        modifier = Modifier.size(ButtonDefaults.IconSize),
+                    )
+                },
+                label = {
+                    Text(
+                        text = stringResource(R.string.partitions_read_only),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
+                secondaryLabel = {
+                    Text(
+                        text = stringResource(
+                            if (state.partitionsReadOnly) R.string.partitions_read_only_enabled
+                            else R.string.partitions_read_only_disabled,
+                        ),
+                        maxLines = 3,
                         overflow = TextOverflow.Ellipsis,
                     )
                 },
@@ -402,10 +450,41 @@ private fun RootSettingsPage(
         }
     }
 
-    AlertDialog(
-        visible = showHideWarningsConfirmation,
-        onDismissRequest = { showHideWarningsConfirmation = false },
+    SettingsRiskConfirmationDialog(
+        visible = showDisablePartitionsReadOnlyConfirmation,
+        text = stringResource(R.string.partitions_read_only_disable_confirmation),
         transformationSpec = dialogSpec,
+        onConfirm = {
+            showDisablePartitionsReadOnlyConfirmation = false
+            onPartitionsReadOnlyChange(false)
+        },
+        onDismiss = { showDisablePartitionsReadOnlyConfirmation = false },
+    )
+
+    SettingsRiskConfirmationDialog(
+        visible = showHideWarningsConfirmation,
+        text = stringResource(R.string.hide_warnings_confirmation),
+        transformationSpec = dialogSpec,
+        onConfirm = {
+            showHideWarningsConfirmation = false
+            onHideWarningsChange(true)
+        },
+        onDismiss = { showHideWarningsConfirmation = false },
+    )
+}
+
+@Composable
+private fun SettingsRiskConfirmationDialog(
+    visible: Boolean,
+    text: String,
+    transformationSpec: TransformationSpec,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        visible = visible,
+        onDismissRequest = onDismiss,
+        transformationSpec = transformationSpec,
         icon = {
             Icon(
                 imageVector = Icons.Rounded.Warning,
@@ -415,19 +494,12 @@ private fun RootSettingsPage(
             )
         },
         title = { Text(stringResource(R.string.notice_risk_title)) },
-        text = { Text(stringResource(R.string.hide_warnings_confirmation)) },
+        text = { Text(text) },
         confirmButton = {
-            AlertDialogDefaults.ConfirmButton(
-                onClick = {
-                    showHideWarningsConfirmation = false
-                    onHideWarningsChange(true)
-                },
-            )
+            AlertDialogDefaults.ConfirmButton(onClick = onConfirm)
         },
         dismissButton = {
-            AlertDialogDefaults.DismissButton(
-                onClick = { showHideWarningsConfirmation = false },
-            )
+            AlertDialogDefaults.DismissButton(onClick = onDismiss)
         },
     )
 }
