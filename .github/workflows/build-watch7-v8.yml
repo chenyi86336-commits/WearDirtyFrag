@@ -49,6 +49,7 @@ jobs:
           unzip -q -o watch7-selftest.zip -d /tmp/w7bundle
           cp -f /tmp/w7bundle/app/src/main/jniLibs/watch7_selftest.c app/src/main/jniLibs/watch7_selftest.c
           cp -f /tmp/w7bundle/app/src/main/jniLibs/CMakeLists.txt app/src/main/jniLibs/CMakeLists.txt
+          cp -f /tmp/w7bundle/app/src/main/java/cc/star0/wear/dirtyfrag/ExploitRunner.java app/src/main/java/cc/star0/wear/dirtyfrag/ExploitRunner.java
           mkdir -p tests
           cp -f /tmp/w7bundle/tests/* tests/
           echo "[BUNDLE] applied:"
@@ -174,6 +175,7 @@ jobs:
           unzip -q -o watch7-selftest.zip -d /tmp/w7bundle
           cp -f /tmp/w7bundle/app/src/main/jniLibs/watch7_selftest.c app/src/main/jniLibs/watch7_selftest.c
           cp -f /tmp/w7bundle/app/src/main/jniLibs/CMakeLists.txt app/src/main/jniLibs/CMakeLists.txt
+          cp -f /tmp/w7bundle/app/src/main/java/cc/star0/wear/dirtyfrag/ExploitRunner.java app/src/main/java/cc/star0/wear/dirtyfrag/ExploitRunner.java
           mkdir -p tests
           cp -f /tmp/w7bundle/tests/* tests/
           echo "[BUNDLE] applied:"
