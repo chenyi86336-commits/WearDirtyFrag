@@ -163,6 +163,7 @@ class MainActivity : ComponentActivity() {
                 WearNavEntry(backStack = backStack, route = route) {
                     RootScreen(
                         state = state,
+                        onRefreshStatus = { refreshStatus() },
                         onRunConfirmed = { startRun() },
                         onOpenProgress = { backStack.navigateFrom(AppRoute.Root, AppRoute.RunProgress) },
                         onOpenManager = { openSuManager() },
@@ -184,6 +185,11 @@ class MainActivity : ComponentActivity() {
                             persistBootSettings(autoSoftReboot = checked)
                         },
                         onModulesChange = { checked -> applyModuleState(checked) },
+                        onPartitionsReadOnlyChange = { checked ->
+                            state.partitionsReadOnly = checked
+                            deCtx!!.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                                .edit().putBoolean(PREF_PARTITIONS_READ_ONLY, checked).apply()
+                        },
                         onHideWarningsChange = { checked ->
                             state.hideWarnings = checked
                             prefs().edit().putBoolean(PREF_HIDE_WARNINGS, checked).apply()
@@ -530,6 +536,40 @@ class MainActivity : ComponentActivity() {
             -1
         }
 
+    private fun refreshStatus() {
+        if (state.refreshingStatus || state.running) return
+        state.refreshingStatus = true
+        val appCtx = applicationContext
+        val currentBoot = bootCount()
+        state.kernelSupport = kernelSupportNow(this)
+        val visibilityJob = refreshPackageVisibility(
+            requestIfDenied = false,
+            forceReloadManagers = true,
+            showDeniedToast = false,
+        )
+        ui.viewModelScope.launch {
+            try {
+                val startedAt = System.currentTimeMillis()
+                val (rootState, bootAutorunOk) = withContext(Dispatchers.IO) {
+                    val rs = RootState.state()
+                    val autorunOk = rs == RootState.State.NOT_HOOKED &&
+                        bootAutorunSucceededThisBoot(appCtx, currentBoot)
+                    rs to autorunOk
+                }
+                visibilityJob?.join()
+                val elapsed = System.currentTimeMillis() - startedAt
+                if (elapsed < MIN_REFRESH_DURATION_MS) {
+                    delay(MIN_REFRESH_DURATION_MS - elapsed)
+                }
+                if (!state.running) {
+                    applyRestoredStatus(rootState, bootAutorunOk)
+                }
+            } finally {
+                state.refreshingStatus = false
+            }
+        }
+    }
+
     private fun restoreLastLogAndStatusAsync() {
         val appCtx = applicationContext
         val currentBoot = bootCount()
@@ -706,6 +746,8 @@ class MainActivity : ComponentActivity() {
         }
         state.modulesEnabled = !deCtx!!.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getBoolean("disable_modules", false)
+        state.partitionsReadOnly = deCtx!!.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(PREF_PARTITIONS_READ_ONLY, true)
         state.running = false
         persistBootSettings(autorun = state.autorun, autoSoftReboot = state.autoReboot)
         setBootReceiverEnabled(state.autorun)
@@ -805,7 +847,7 @@ class MainActivity : ComponentActivity() {
         requestIfDenied: Boolean,
         forceReloadManagers: Boolean,
         showDeniedToast: Boolean,
-    ) {
+    ): Job? {
         val gen = ++ui.suManagerLoadGen
         val hadVisibility = state.hasPackageVisibility
         val permissionGranted = try {
@@ -821,11 +863,11 @@ class MainActivity : ComponentActivity() {
             if (showDeniedToast) {
                 Toast.makeText(this, R.string.query_all_packages_denied, Toast.LENGTH_LONG).show()
             }
-            return
+            return null
         }
         val appCtx = applicationContext
         val shouldScanManagers = forceReloadManagers || !hadVisibility
-        lifecycleScope.launch {
+        return lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) {
                 val apps = try {
                     appCtx.packageManager.getInstalledApplications(0)
@@ -930,6 +972,7 @@ class MainActivity : ComponentActivity() {
         private const val PREFS = "dfroot"
         private const val PREF_SU_MANAGER = "su_manager"
         private const val PREF_HIDE_WARNINGS = "hide_warnings"
+        private const val PREF_PARTITIONS_READ_ONLY = "partitions_read_only"
         private const val PREF_AUTO_SOFT_REBOOT = "auto_soft_reboot"
         private const val PREF_AUTORUN = "autorun"
         private const val PREF_AUTORUN_LEGACY = "autorun_expert_hint"
@@ -939,6 +982,7 @@ class MainActivity : ComponentActivity() {
         private const val PREF_BOOT_AUTORUN_COUNT = "boot_autorun_boot_count"
         private const val LOG_HEADER = "SYSTEM"
         private const val RUN_SUCCESS_DISMISS_DELAY_MS = 350L
+        private const val MIN_REFRESH_DURATION_MS = 350L
 
         private val LOG_STEP_DOTS_REGEX = Regex("\\d+\\s*([\u2026]|\\.{3})?")
         private val LOG_OFFSET_REGEX = Regex("\\+0x[0-9a-fA-F]+$")

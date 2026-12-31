@@ -2,7 +2,7 @@ plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
     id("org.jetbrains.kotlin.plugin.serialization")
-    id("cc.star0.wear.lib.cnwearoverlay") version "1.3.0"
+    id("cc.star0.wear.lib.cnwearoverlay") version "1.3.1"
 }
 
 android {
@@ -17,8 +17,8 @@ android {
         applicationId = "cc.star0.wear.dirtyfrag"
         minSdk = 31
         targetSdk = 37
-        versionCode = 3
-        versionName = "1.2"
+        versionCode = 4
+        versionName = "1.3"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")

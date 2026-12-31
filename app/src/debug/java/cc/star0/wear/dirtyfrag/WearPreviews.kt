@@ -37,6 +37,7 @@ private fun RootScreenPreview() {
         AppScaffold(modifier = Modifier.fillMaxSize()) {
             RootScreen(
                 state = state,
+                onRefreshStatus = {},
                 onRunConfirmed = {},
                 onOpenProgress = {},
                 onOpenManager = {},
@@ -46,6 +47,7 @@ private fun RootScreenPreview() {
                 onAutorunChange = {},
                 onAutoRebootChange = {},
                 onModulesChange = {},
+                onPartitionsReadOnlyChange = {},
                 onHideWarningsChange = {},
                 onOpenAbout = {},
             )
